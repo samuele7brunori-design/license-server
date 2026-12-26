@@ -14,9 +14,17 @@ from pathlib import Path
 try:
     from license_server.db import connect_database, is_postgres
     from license_server.license_v2 import create_license, init_schema, store_activation_key
+    from license_server.accounts_admin import AdminError, find_account, link_license, unlink_license
+    from license_server.release_storage import (
+        ReleaseStorageError,
+        configured_backend,
+        configured_s3_storage,
+    )
 except ImportError:
     from db import connect_database, is_postgres
     from license_v2 import create_license, init_schema, store_activation_key
+    from accounts_admin import AdminError, find_account, link_license, unlink_license
+    from release_storage import ReleaseStorageError, configured_backend, configured_s3_storage
 
 
 def _database_path(value: str | None) -> Path:
@@ -47,6 +55,48 @@ def _open_connection(path: Path, database_url: str | None = None):
         connection.close()
 
 
+def _validate_release(source: Path, version: str, notes: str) -> tuple[Path, int, str]:
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", version):
+        raise ValueError("Versione non valida (usare es. 1.2.3)")
+    if len(notes) > 10_000:
+        raise ValueError("Note release troppo lunghe")
+    source = source.resolve(strict=True)
+    if not source.is_file() or source.stat().st_size < 1:
+        raise ValueError("File release vuoto o non valido")
+    digest = hashlib.sha256()
+    with source.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return source, source.stat().st_size, digest.hexdigest()
+
+
+def _store_release_metadata(
+    connection,
+    *,
+    version: str,
+    notes: str,
+    backend: str,
+    object_key: str,
+    size: int,
+    sha256: str,
+) -> None:
+    values = {
+        "current_version": version,
+        "version_notes": notes,
+        "exe_filename": "TapeSense.exe",
+        "release_storage_backend": backend,
+        "release_object_key": object_key,
+        "release_size": str(size),
+        "release_sha256": sha256,
+    }
+    for key, value in values.items():
+        connection.execute(
+            "INSERT INTO app_config(key,value) VALUES(?,?) "
+            "ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value",
+            (key, value),
+        )
+
+
 def publish_release(
     connection: sqlite3.Connection,
     *,
@@ -56,25 +106,17 @@ def publish_release(
     notes: str,
 ) -> tuple[Path, str]:
     """Atomically publish an update binary and its server metadata."""
-    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,3}", version):
-        raise ValueError("Versione non valida (usare es. 1.2.3)")
-    if len(notes) > 10_000:
-        raise ValueError("Note release troppo lunghe")
-    source = source.resolve(strict=True)
-    if not source.is_file() or source.stat().st_size < 1:
-        raise ValueError("File release vuoto o non valido")
+    source, size, sha256 = _validate_release(source, version, notes)
     uploads_dir.mkdir(parents=True, exist_ok=True)
     destination = uploads_dir / "TapeSense.exe"
     temporary = uploads_dir / "TapeSense.exe.tmp"
     previous = uploads_dir / "TapeSense.exe.previous"
-    digest = hashlib.sha256()
     try:
         with source.open("rb") as incoming, temporary.open("wb") as outgoing:
             while True:
                 block = incoming.read(1024 * 1024)
                 if not block:
                     break
-                digest.update(block)
                 outgoing.write(block)
             outgoing.flush()
             os.fsync(outgoing.fileno())
@@ -84,16 +126,14 @@ def publish_release(
             os.replace(destination, previous)
         try:
             os.replace(temporary, destination)
-            connection.execute(
-                "INSERT OR REPLACE INTO app_config(key,value) VALUES('current_version',?)",
-                (version,),
-            )
-            connection.execute(
-                "INSERT OR REPLACE INTO app_config(key,value) VALUES('version_notes',?)",
-                (notes,),
-            )
-            connection.execute(
-                "INSERT OR REPLACE INTO app_config(key,value) VALUES('exe_filename','TapeSense.exe')"
+            _store_release_metadata(
+                connection,
+                version=version,
+                notes=notes,
+                backend="local",
+                object_key="TapeSense.exe",
+                size=size,
+                sha256=sha256,
             )
             connection.commit()
             previous.unlink(missing_ok=True)
@@ -105,7 +145,38 @@ def publish_release(
             raise
     finally:
         temporary.unlink(missing_ok=True)
-    return destination, digest.hexdigest()
+    return destination, sha256
+
+
+def publish_release_s3(connection, *, source: Path, version: str, notes: str) -> tuple[str, str]:
+    """Upload an immutable artifact, verify it, then atomically publish metadata."""
+    source, size, sha256 = _validate_release(source, version, notes)
+    storage = configured_s3_storage()
+    object_key = storage.upload_release(
+        source,
+        version=version,
+        sha256=sha256,
+        size=size,
+    )
+    try:
+        _store_release_metadata(
+            connection,
+            version=version,
+            notes=notes,
+            backend="s3",
+            object_key=object_key,
+            size=size,
+            sha256=sha256,
+        )
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        try:
+            storage.delete_release(object_key)
+        except Exception:
+            pass
+        raise
+    return object_key, sha256
 
 
 def main() -> int:
@@ -118,6 +189,7 @@ def main() -> int:
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
+    commands.add_parser("init-schema", help="Crea o aggiorna esplicitamente lo schema database")
     create = commands.add_parser("create", help="Crea una chiave, mostrata una sola volta")
     create.add_argument("--plan", choices=("lifetime", "yearly", "monthly"), default="lifetime")
     create.add_argument("--days", type=int, help="Scadenza tra N giorni")
@@ -130,6 +202,14 @@ def main() -> int:
     restore.add_argument("license_id")
     device = commands.add_parser("revoke-device", help="Revoca un singolo dispositivo")
     device.add_argument("device_id")
+    link = commands.add_parser("link-account", help="Collega una licenza all'account di un cliente")
+    link.add_argument("license_id")
+    target = link.add_mutually_exclusive_group(required=True)
+    target.add_argument("--email", help="Email dell'account (il cliente deve aver già fatto l'accesso)")
+    target.add_argument("--account-id")
+    link.add_argument("--force", action="store_true", help="Sposta la licenza da un altro account")
+    unlink = commands.add_parser("unlink-account", help="Scollega una licenza dal suo account")
+    unlink.add_argument("license_id")
     migrate = commands.add_parser(
         "migrate-legacy", help="Hasha le chiavi della tabella SQLite legacy nello schema v2"
     )
@@ -154,7 +234,9 @@ def main() -> int:
     if not database_url:
         path.parent.mkdir(parents=True, exist_ok=True)
     with _open_connection(path, database_url) as db:
-        if args.command == "create":
+        if args.command == "init-schema":
+            print("Schema licensing inizializzato.")
+        elif args.command == "create":
             pepper = os.environ.get("LICENSE_KEY_PEPPER", "").strip()
             if args.neon and not pepper:
                 pepper = getpass.getpass("LICENSE_KEY_PEPPER (input nascosto): ").strip()
@@ -174,6 +256,20 @@ def main() -> int:
             )
             print(f"ID: {license_id}")
             print(f"CHIAVE (visibile solo ora): {raw_key}")
+        elif args.command == "link-account":
+            try:
+                account_id = args.account_id or find_account(db, args.email)["id"]
+                outcome = link_license(db, args.license_id, account_id, force=args.force)
+            except AdminError as exc:
+                parser.error(str(exc))
+            print({"linked": "Licenza collegata.", "moved": "Licenza spostata sul nuovo account.",
+                   "already_linked": "Licenza già collegata a questo account."}[outcome])
+        elif args.command == "unlink-account":
+            try:
+                unlink_license(db, args.license_id)
+            except AdminError as exc:
+                parser.error(str(exc))
+            print("Licenza scollegata: la chiave torna a valere da sola.")
         elif args.command == "list":
             rows = db.execute(
                 "SELECT id,key_last4,plan,expires_at,max_devices,active,created_at "
@@ -246,23 +342,34 @@ def main() -> int:
                     skipped += 1
             print(f"Migrazione completata: {imported} importate, {skipped} già presenti.")
         elif args.command == "publish-release":
-            if is_postgres(db):
-                parser.error(
-                    "publish-release non può salvare il file eseguibile nel filesystem "
-                    "temporaneo di Render"
-                )
-            uploads = Path(
-                os.environ.get(
-                    "LICENSE_UPLOADS_DIR", str(path.parent / "uploads")
-                )
-            ).resolve()
-            destination, digest = publish_release(
-                db,
-                source=args.file,
-                uploads_dir=uploads,
-                version=args.version,
-                notes=args.notes,
-            )
+            try:
+                backend = configured_backend()
+                if backend == "s3":
+                    destination, digest = publish_release_s3(
+                        db,
+                        source=args.file,
+                        version=args.version,
+                        notes=args.notes,
+                    )
+                else:
+                    if is_postgres(db):
+                        parser.error(
+                            "Con PostgreSQL configurare RELEASE_STORAGE_BACKEND=s3"
+                        )
+                    uploads = Path(
+                        os.environ.get(
+                            "LICENSE_UPLOADS_DIR", str(path.parent / "uploads")
+                        )
+                    ).resolve()
+                    destination, digest = publish_release(
+                        db,
+                        source=args.file,
+                        uploads_dir=uploads,
+                        version=args.version,
+                        notes=args.notes,
+                    )
+            except (ReleaseStorageError, ValueError) as exc:
+                parser.error(str(exc))
             print(f"Release pubblicata: {destination}")
             print(f"SHA256: {digest}")
     return 0

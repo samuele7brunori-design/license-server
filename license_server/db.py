@@ -47,10 +47,26 @@ class PostgresConnection:
         self._connection = raw_connection
 
     @classmethod
-    def connect(cls, url: str) -> "PostgresConnection":
+    def connect(
+        cls,
+        url: str,
+        *,
+        autocommit: bool = False,
+        application_name: str = "tapesense-license-admin",
+    ) -> "PostgresConnection":
         import psycopg
 
-        return cls(psycopg.connect(url))
+        # Read-only requests must not create implicit transactions that are
+        # rolled back at teardown.  Write paths already delimit their critical
+        # sections explicitly with BEGIN/commit/rollback.
+        return cls(
+            psycopg.connect(
+                url,
+                autocommit=autocommit,
+                connect_timeout=8,
+                application_name=application_name,
+            )
+        )
 
     @staticmethod
     def _adapt_sql(sql: str) -> str:
@@ -86,9 +102,19 @@ class PostgresConnection:
         return False
 
 
-def connect_database(database_url: str | None, sqlite_path: str):
+def connect_database(
+    database_url: str | None,
+    sqlite_path: str,
+    *,
+    autocommit: bool = False,
+    application_name: str = "tapesense-license-admin",
+):
     if database_url:
-        return PostgresConnection.connect(database_url)
+        return PostgresConnection.connect(
+            database_url,
+            autocommit=autocommit,
+            application_name=application_name,
+        )
     connection = sqlite3.connect(sqlite_path, detect_types=sqlite3.PARSE_DECLTYPES)
     connection.row_factory = sqlite3.Row
     return connection

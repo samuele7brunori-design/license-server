@@ -74,9 +74,14 @@ tapesense-license-manage publish-release --file /percorso/TapeSense.exe \
   --version 1.2.3 --notes "Correzioni di sicurezza"
 ```
 
-`publish-release` copia prima in un file temporaneo, forza il flush su disco e usa
-una sostituzione atomica; versione e note vengono aggiornate soltanto dopo che il
-binario è completo. Il server calcola e firma il manifest a ogni richiesta.
+Con `RELEASE_STORAGE_BACKEND=s3`, `publish-release` carica un oggetto immutabile e
+versionato, ne verifica dimensione e SHA-256 tramite il backend e solo dopo aggiorna
+atomicamente i metadati su PostgreSQL. Render genera URL di download firmati e
+brevi usando credenziali di sola lettura; le credenziali di scrittura rimangono
+esclusivamente sulla macchina amministrativa. Vedere `R2_DEPLOYMENT.md`.
+
+Il backend locale resta disponibile per sviluppo e usa una sostituzione atomica.
+Non è ammesso insieme a PostgreSQL perché il filesystem Free di Render è temporaneo.
 
 La chiave grezza compare una sola volta durante `create`: consegnarla tramite un
 canale distinto dall'email dell'account quando il rischio lo giustifica. Backup del

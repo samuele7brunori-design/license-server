@@ -2,21 +2,21 @@ services:
   - type: web
     name: tapesense-license-server
     env: python
-    plan: starter
+    plan: free
     buildCommand: pip install -r license_server/requirements.txt
-    startCommand: gunicorn license_server.server:app --bind 0.0.0.0:$PORT --workers 2 --timeout 60
+    # One small threaded worker is sufficient for the low-volume licensing API.
+    # Multiple processes duplicated cold-start imports, RAM and schema checks.
+    startCommand: gunicorn license_server.server:app --bind 0.0.0.0:$PORT --workers 1 --threads 2 --timeout 60
     # Liveness only: /health must never query DATABASE_URL, otherwise Render's
     # frequent probes prevent Neon from scaling to zero.
     healthCheckPath: /health
-    disk:
-      name: license-data
-      mountPath: /var/data
-      sizeGB: 1
     envVars:
+      - key: DATABASE_URL
+        sync: false
       - key: LICENSE_DB_PATH
-        value: /var/data/licenses.db
+        value: /tmp/licenses.db
       - key: LICENSE_UPLOADS_DIR
-        value: /var/data/uploads
+        value: /tmp/uploads
       - key: LICENSE_KEY_PEPPER
         sync: false
       - key: LICENSE_SIGNING_PRIVATE_KEY_B64
@@ -29,3 +29,19 @@ services:
         value: "0"
       - key: ENABLE_LEGACY_ADMIN
         value: "0"
+      - key: RELEASE_STORAGE_BACKEND
+        value: s3
+      - key: RELEASE_S3_ENDPOINT_URL
+        sync: false
+      - key: RELEASE_S3_REGION
+        value: auto
+      - key: RELEASE_S3_BUCKET
+        sync: false
+      - key: RELEASE_S3_ACCESS_KEY_ID
+        sync: false
+      - key: RELEASE_S3_SECRET_ACCESS_KEY
+        sync: false
+      - key: RELEASE_S3_PREFIX
+        value: tapesense/releases
+      - key: RELEASE_DOWNLOAD_URL_TTL_SECONDS
+        value: "300"

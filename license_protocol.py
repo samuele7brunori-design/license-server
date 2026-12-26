@@ -24,6 +24,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 LEASE_DOMAIN = b"TAPESENSE-LICENSE-LEASE-V2\0"
 CHALLENGE_DOMAIN = b"TAPESENSE-LICENSE-CHALLENGE-V2\0"
 RELEASE_DOMAIN = b"TAPESENSE-RELEASE-MANIFEST-V2\0"
+# Account requests signed by the device key (login exchange and account actions).
+ACCOUNT_DOMAIN = b"TAPESENSE-ACCOUNT-REQUEST-V1\0"
 MAX_TOKEN_BYTES = 16 * 1024
 REQUIRED_LEASE_CLAIMS = {
     "protocol_version",
@@ -52,6 +54,13 @@ REQUIRED_RELEASE_CLAIMS = {
 
 class LicenseProtocolError(ValueError):
     """Raised when a license message is malformed, untrusted, or expired."""
+
+
+class LicenseClockError(LicenseProtocolError):
+    """An authentic lease whose times do not fit this computer's clock.
+
+    Not a verdict on the license: the system clock is wrong (or was set back).
+    Callers must not treat it as a server refusal."""
 
 
 def _b64url_encode(value: bytes) -> str:
@@ -280,7 +289,7 @@ def decode_and_verify_lease(
         raise LicenseProtocolError("Intervalli temporali lease incoerenti")
     reference = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     if (issued - reference).total_seconds() > 300:
-        raise LicenseProtocolError("Lease emesso nel futuro")
+        raise LicenseClockError("Lease emesso nel futuro")
     if require_fresh and expires <= reference:
         raise LicenseProtocolError("Lease scaduto")
     return dict(payload)
@@ -323,3 +332,30 @@ def verify_challenge_signature(
         )
     except (InvalidSignature, LicenseProtocolError) as exc:
         raise LicenseProtocolError("Firma challenge non valida") from exc
+
+
+def account_request_message(kind: str, fields: Mapping[str, Any]) -> bytes:
+    """Domain-separated bytes a device signs for an account request.
+
+    ``kind`` names the request ("exchange" or "action") so a signature made
+    for one can never be replayed as the other.
+    """
+    if kind not in {"exchange", "action"} or not isinstance(fields, Mapping):
+        raise LicenseProtocolError("Richiesta account non valida")
+    return ACCOUNT_DOMAIN + canonical_json({"kind": kind, "fields": dict(fields)})
+
+
+def sign_account_request(private_key_b64: str, kind: str, fields: Mapping[str, Any]) -> str:
+    signature = private_key_from_b64(private_key_b64).sign(account_request_message(kind, fields))
+    return _b64url_encode(signature)
+
+
+def verify_account_request(
+    public_key_b64: str, signature_b64: str, kind: str, fields: Mapping[str, Any]
+) -> None:
+    try:
+        public_key_from_b64(public_key_b64).verify(
+            _b64url_decode(signature_b64), account_request_message(kind, fields)
+        )
+    except (InvalidSignature, LicenseProtocolError) as exc:
+        raise LicenseProtocolError("Firma della richiesta account non valida") from exc

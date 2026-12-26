@@ -17,13 +17,12 @@ import os
 import io
 import csv
 import json
-import time
 import secrets
 import sqlite3
 import hashlib
 import functools
 import string
-from collections import defaultdict
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -33,6 +32,11 @@ from flask import (
 )
 from license_protocol import sign_release_manifest
 from license_server.db import connect_database, is_postgres
+from license_server.release_storage import (
+    ReleaseStorageError,
+    configured_backend,
+    configured_s3_storage,
+)
 
 # ---------------------------------------------------------------------------
 # App setup
@@ -62,6 +66,13 @@ def _safe_upload_path(filename: str) -> Path | None:
     return candidate
 
 try:
+    from license_server.traffic_guard import RateLimiter as _RateLimiter
+    from license_server.accounts_routes import create_account_blueprint as _create_account_blueprint
+except ImportError:  # deployed files live side-by-side under /opt/license_server
+    from traffic_guard import RateLimiter as _RateLimiter
+    from accounts_routes import create_account_blueprint as _create_account_blueprint
+
+try:
     from license_server.license_v2 import create_blueprint as _create_v2_blueprint
     from license_server.license_v2 import init_schema as _init_v2_schema
     from license_server.license_v2 import authenticate_bearer_lease as _authenticate_v2
@@ -79,7 +90,12 @@ except ImportError:  # deployed files live side-by-side under /opt/license_serve
 
 def _get_db() -> sqlite3.Connection:
     if "db" not in g:
-        g.db = connect_database(os.environ.get("DATABASE_URL"), str(DB_PATH))
+        g.db = connect_database(
+            os.environ.get("DATABASE_URL"),
+            str(DB_PATH),
+            autocommit=True,
+            application_name="tapesense-license-server",
+        )
         if not is_postgres(g.db):
             g.db.execute("PRAGMA journal_mode=WAL")
             g.db.execute("PRAGMA foreign_keys=ON")
@@ -122,7 +138,7 @@ def _init_db():
             """
         )
         for key, value in (
-            ("current_version", "1.1.0"),
+            ("current_version", "1.1.1"),
             ("version_notes", ""),
             ("exe_filename", "TapeSense.exe"),
         ):
@@ -163,7 +179,7 @@ def _init_db():
             value TEXT
         );
     """)
-    conn.execute("INSERT OR IGNORE INTO app_config(key,value) VALUES('current_version','1.1.0')")
+    conn.execute("INSERT OR IGNORE INTO app_config(key,value) VALUES('current_version','1.1.1')")
     conn.execute("INSERT OR IGNORE INTO app_config(key,value) VALUES('version_notes','')")
     conn.execute("INSERT OR IGNORE INTO app_config(key,value) VALUES('exe_filename','TapeSense.exe')")
     _init_v2_schema(conn)
@@ -175,23 +191,18 @@ def _init_db():
 # Rate limiting
 # ---------------------------------------------------------------------------
 
-_rate_cache: dict = defaultdict(list)
-_MAX_RATE_KEYS = 10_000
+_rate_limiter = _RateLimiter(max_keys=10_000)
 
 
 def _check_rate(ip: str, limit: int = 10, window: int = 60) -> bool:
     """Returns True if allowed, False if rate limited."""
-    if ip not in _rate_cache and len(_rate_cache) >= _MAX_RATE_KEYS:
-        _rate_cache.clear()
-    now = time.time()
-    _rate_cache[ip] = [t for t in _rate_cache[ip] if now - t < window]
-    if len(_rate_cache[ip]) >= limit:
-        return False
-    _rate_cache[ip].append(now)
-    return True
+    return _rate_limiter.allow(ip, limit, window)
 
 
 app.register_blueprint(_create_v2_blueprint(_get_db, _check_rate))
+# Accounts keep login codes and action tokens in process memory: the service
+# must run a single worker (see render.yaml / Procfile).
+app.register_blueprint(_create_account_blueprint(_get_db, _check_rate))
 
 
 @app.get("/health")
@@ -239,9 +250,14 @@ def _now_iso() -> str:
 
 
 def _get_config(key: str) -> str:
-    db = _get_db()
-    row = db.execute("SELECT value FROM app_config WHERE key=?", (key,)).fetchone()
-    return row["value"] if row else ""
+    # A request sees one coherent release snapshot and makes one database trip.
+    # Do not cache across requests: a new publication must be visible immediately.
+    if "license_config" not in g:
+        g.license_config = {
+            row["key"]: row["value"]
+            for row in _get_db().execute("SELECT key,value FROM app_config").fetchall()
+        }
+    return g.license_config.get(key, "")
 
 
 def _set_config(key: str, value: str):
@@ -251,6 +267,53 @@ def _set_config(key: str, value: str):
         (key, value),
     )
     _get_db().commit()
+    if "license_config" in g:
+        g.license_config[key] = value
+
+
+def _release_descriptor():
+    """Return trusted manifest metadata without downloading the remote artifact."""
+    backend = (_get_config("release_storage_backend") or "local").strip().lower()
+    filename = _get_config("exe_filename") or "TapeSense.exe"
+    if backend == "s3":
+        if configured_backend() != "s3":
+            raise ReleaseStorageError("Il database richiede storage S3 non configurato")
+        object_key = _get_config("release_object_key")
+        sha256 = _get_config("release_sha256").lower()
+        size_text = _get_config("release_size")
+        if not object_key or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+            raise ReleaseStorageError("Metadati release S3 incompleti")
+        try:
+            size = int(size_text)
+        except (TypeError, ValueError) as exc:
+            raise ReleaseStorageError("Dimensione release S3 non valida") from exc
+        if size < 1:
+            raise ReleaseStorageError("Dimensione release S3 non valida")
+        return {
+            "backend": "s3",
+            "filename": filename,
+            "object_key": object_key,
+            "size": size,
+            "sha256": sha256,
+        }
+    if backend != "local":
+        raise ReleaseStorageError("Backend release memorizzato non supportato")
+    exe_path = _safe_upload_path(filename)
+    if exe_path is None:
+        raise ReleaseStorageError("File release locale non valido")
+    if not exe_path.is_file():
+        return None
+    digest = hashlib.sha256()
+    with exe_path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return {
+        "backend": "local",
+        "filename": filename,
+        "path": exe_path,
+        "size": exe_path.stat().st_size,
+        "sha256": digest.hexdigest(),
+    }
 
 
 def _validate_license(key: str, hw_id: str) -> tuple[bool, str, sqlite3.Row | None]:
@@ -483,7 +546,7 @@ def api_deactivate():
 
 def _v2_authorized():
     try:
-        return _authenticate_v2(_get_db(), request.headers.get("Authorization", ""))
+        return _authenticate_v2(_get_db, request.headers.get("Authorization", ""))
     except Exception:
         return None
 
@@ -494,24 +557,21 @@ def api_version_v2():
         return jsonify({"ok": False, "message": "Licenza o dispositivo non validi."}), 403
     version = _get_config("current_version")
     notes = _get_config("version_notes")
-    exe_name = _get_config("exe_filename") or "TapeSense.exe"
-    exe_path = _safe_upload_path(exe_name)
-    if exe_path is None:
-        return jsonify({"ok": False, "message": "File release non valido."}), 503
-    if not exe_path.is_file():
+    try:
+        release = _release_descriptor()
+    except Exception:
+        app.logger.exception("Configurazione storage release non valida")
+        return jsonify({"ok": False, "message": "Storage aggiornamenti non disponibile."}), 503
+    if release is None:
         return jsonify({"version": version, "notes": notes, "download_available": False})
-    digest = hashlib.sha256()
-    with exe_path.open("rb") as handle:
-        for block in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(block)
     issued = datetime.now(timezone.utc)
     manifest = sign_release_manifest({
         "protocol_version": 2,
         "audience": "tapesense-update",
         "version": version,
-        "filename": exe_name,
-        "size": exe_path.stat().st_size,
-        "sha256": digest.hexdigest(),
+        "filename": release["filename"],
+        "size": release["size"],
+        "sha256": release["sha256"],
         "issued_at": issued.isoformat(),
         "manifest_expires_at": (issued + timedelta(hours=1)).isoformat(),
         "notes": notes,
@@ -527,14 +587,33 @@ def api_version_v2():
 def api_download_v2():
     if not _v2_authorized():
         return jsonify({"ok": False, "message": "Licenza o dispositivo non validi."}), 403
-    exe_name = _get_config("exe_filename") or "TapeSense.exe"
-    exe_path = _safe_upload_path(exe_name)
-    if exe_path is None or not exe_path.is_file():
+    try:
+        release = _release_descriptor()
+    except ReleaseStorageError:
+        if (_get_config("release_storage_backend") or "local").strip().lower() == "local":
+            return jsonify({"ok": False, "message": "File non disponibile sul server."}), 404
+        app.logger.exception("Configurazione storage release non valida")
+        return jsonify({"ok": False, "message": "Storage aggiornamenti non disponibile."}), 503
+    except Exception:
+        app.logger.exception("Configurazione storage release non valida")
+        return jsonify({"ok": False, "message": "Storage aggiornamenti non disponibile."}), 503
+    if release is None:
         return jsonify({"ok": False, "message": "File non disponibile sul server."}), 404
+    if release["backend"] == "s3":
+        try:
+            target = configured_s3_storage().presigned_download_url(
+                release["object_key"], release["filename"]
+            )
+        except Exception:
+            app.logger.exception("Creazione URL download release non riuscita")
+            return jsonify({"ok": False, "message": "Download temporaneamente non disponibile."}), 503
+        response = redirect(target, code=302)
+        response.headers["Cache-Control"] = "no-store"
+        return response
     return send_file(
-        str(exe_path),
+        str(release["path"]),
         as_attachment=True,
-        download_name=exe_name,
+        download_name=release["filename"],
         mimetype="application/octet-stream",
     )
 
@@ -1021,7 +1100,11 @@ def admin_licenses_export():
 # Startup
 # ---------------------------------------------------------------------------
 
-_init_db()
+# SQLite development/tests retain eager initialization. Production PostgreSQL
+# schema changes are an explicit deployment operation (`manage_v2 init-schema`),
+# so neither process startup nor the first user request performs DDL.
+if not os.environ.get("DATABASE_URL"):
+    _init_db()
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5001))

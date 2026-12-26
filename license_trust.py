@@ -30,3 +30,25 @@ def get_trusted_license_public_keys() -> dict[str, str]:
                 raise RuntimeError("TAPESENSE_LICENSE_PUBLIC_KEYS_JSON non valido")
             keys.update(parsed)
     return keys
+
+
+# Chiavi pubbliche Ed25519 che firmano ``latest.json`` delle release (vedi
+# core/app_update/ e build_scripts/sign_update_manifest.py). Chiave dedicata,
+# diversa da quella delle licenze: la firma la fa la CI di pubblicazione.
+# Vuota = manifest non firmati accettati (solo integrità SHA-256 + host GitHub).
+EMBEDDED_UPDATE_PUBLIC_KEYS: dict[str, str] = {}
+
+
+def get_trusted_update_public_keys() -> dict[str, str]:
+    keys = dict(EMBEDDED_UPDATE_PUBLIC_KEYS)
+    if not getattr(sys, "frozen", False):
+        raw = os.environ.get("TAPESENSE_UPDATE_PUBLIC_KEYS_JSON", "")
+        if raw:
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict) or not all(
+                isinstance(key, str) and isinstance(value, str)
+                for key, value in parsed.items()
+            ):
+                raise RuntimeError("TAPESENSE_UPDATE_PUBLIC_KEYS_JSON non valido")
+            keys.update(parsed)
+    return keys
