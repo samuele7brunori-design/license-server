@@ -131,6 +131,19 @@ def link_by_device(db, account_id: str, *, license_id: str, device_id: str, publ
     ).fetchone()
     if not lic or not device or device["public_key_sha256"] != public_key_sha256:
         raise AccountError(403, "La licenza di questo computer non è più valida.", "license_invalid")
+    if not row_value(lic, "account_id"):
+        # Only the computer that activated the license first may claim it: a
+        # leaked key lets a stranger take a free slot, but he always comes
+        # after the owner, so his device can never move the license to his
+        # account (and then release the owner's computer).
+        first = db.execute(
+            "SELECT id FROM devices_v2 WHERE license_id=? AND revoked=0 "
+            "ORDER BY activated_at, id LIMIT 1", (license_id,),
+        ).fetchone()
+        if first and first["id"] != device_id:
+            raise AccountError(409, "Questa licenza è attiva anche su un altro computer: collegala "
+                                    "all'account dal primo computer su cui l'hai attivata. Se non lo "
+                                    "hai più, scrivi all'assistenza.", "license_in_use")
     outcome = _link(db, lic, account_id, "device")
     if label and not (row_value(device, "label") or ""):
         db.execute("UPDATE devices_v2 SET label=? WHERE id=?", (label, device_id))

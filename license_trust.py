@@ -36,7 +36,9 @@ def get_trusted_license_public_keys() -> dict[str, str]:
 # core/app_update/ e build_scripts/sign_update_manifest.py). Chiave dedicata,
 # diversa da quella delle licenze: la firma la fa la CI di pubblicazione.
 # Vuota = manifest non firmati accettati (solo integrità SHA-256 + host GitHub).
-EMBEDDED_UPDATE_PUBLIC_KEYS: dict[str, str] = {}
+EMBEDDED_UPDATE_PUBLIC_KEYS: dict[str, str] = {
+    "release-2026-12": "3YOTCIK-bZk4kD9TczRrefr9TPtx90KeSklsOPsrmjA",
+}
 
 
 def get_trusted_update_public_keys() -> dict[str, str]:
