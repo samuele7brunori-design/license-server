@@ -146,6 +146,64 @@ def public_key_from_private_b64(private_key_b64: str) -> str:
     return public_key_to_b64(private_key_from_b64(private_key_b64).public_key())
 
 
+# --- Chiave di attivazione: forma canonica ------------------------------------
+# La chiave viaggia per mail, WhatsApp, Word, PDF: lungo la strada i trattini
+# diventano trattini tipografici (– — ‐ −), compaiono spazi non separabili o
+# invisibili (U+200B, U+00AD, U+FEFF) e a volte i trattini spariscono o
+# diventano spazi. Il server confronta l'hash della stringa esatta: uno solo di
+# quei caratteri trasformava una chiave giusta in "Licenza o dispositivo non
+# validi". Client e server riportano qui la chiave alla sua forma canonica, e
+# lo fanno con la stessa funzione, così non possono divergere.
+_TAPE_KEY_FLEX = re.compile(
+    r"(?<![A-Z0-9])TAPE[\s-]*([0-9A-F]{8})[\s-]*([0-9A-F]{8})[\s-]*([0-9A-F]{8})[\s-]*([0-9A-F]{8})(?![A-Z0-9])"
+)
+# Stessa forma accettata dal server prima di qualunque query (traffic_guard).
+ACTIVATION_KEY_SHAPE = re.compile(r"[A-Z0-9][A-Z0-9_-]{11,127}")
+MAX_ACTIVATION_KEY_INPUT = 4096
+
+
+def _plain_key_text(value: Any) -> str:
+    import unicodedata
+
+    text = unicodedata.normalize("NFKC", str(value or ""))
+    out = []
+    for char in text:
+        category = unicodedata.category(char)
+        if category == "Pd" or char == "\u2212":  # ogni trattino, e il segno meno
+            out.append("-")
+        elif char.isspace():
+            out.append(char if char in " \t\r\n" else " ")
+        elif category in {"Cf", "Cc", "Co", "Cn"}:
+            continue  # invisibili e di controllo: nessuna chiave li contiene
+        else:
+            out.append(char)
+    return "".join(out).strip().upper()
+
+
+def activation_key_candidates(value: Any) -> list[str]:
+    """Chiavi ``TAPE-`` a 4 gruppi esadecimali trovate nel testo, in forma canonica."""
+    return [
+        "TAPE-" + "-".join(groups)
+        for groups in _TAPE_KEY_FLEX.findall(_plain_key_text(value)[:MAX_ACTIVATION_KEY_INPUT])
+    ]
+
+
+def normalize_activation_key(value: Any) -> str:
+    """Forma canonica di una chiave incollata (anche dentro una riga di testo).
+
+    - una sola chiave ``TAPE-XXXXXXXX-…`` nel testo: quella, con i trattini giusti;
+    - più chiavi: il testo ripulito, senza indovinare quale (il server rifiuta);
+    - nessuna (es. formati storici): il testo ripulito (trattini e maiuscole).
+    """
+    candidates = activation_key_candidates(value)
+    if len(candidates) == 1:
+        return candidates[0]
+    # Nessuna o più chiavi TAPE a 4 gruppi: il testo ripulito, spazi interni
+    # compresi. Ricompattarli renderebbe "plausibili" stringhe qualunque e
+    # sveglierebbe il database del server per niente (traffic_guard).
+    return _plain_key_text(value)[:MAX_ACTIVATION_KEY_INPUT]
+
+
 def generate_device_keypair() -> tuple[str, str]:
     private_key = Ed25519PrivateKey.generate()
     return private_key_to_b64(private_key), public_key_to_b64(private_key.public_key())

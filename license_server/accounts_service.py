@@ -11,6 +11,8 @@ import os
 import uuid
 from datetime import timedelta
 
+from license_protocol import MAX_ACTIVATION_KEY_INPUT, normalize_activation_key
+
 try:
     from license_server.device_binding import BindingRefused, active_devices, bind_device, lock_license
     from license_server.license_v2 import (
@@ -151,7 +153,8 @@ def link_by_device(db, account_id: str, *, license_id: str, device_id: str, publ
 
 
 def link_by_key(db, account_id: str, *, activation_key: str, pepper: str) -> str:
-    key = (activation_key or "").strip().upper()
+    raw_key = str(activation_key or "")
+    key = normalize_activation_key(raw_key) if len(raw_key) <= MAX_ACTIVATION_KEY_INPUT else ""
     if not plausible_activation_key(key):
         raise AccountError(400, "Chiave di licenza non valida.", "key_invalid")
     lic = db.execute("SELECT * FROM licenses_v2 WHERE key_hash=?", (_key_hash(key, pepper),)).fetchone()

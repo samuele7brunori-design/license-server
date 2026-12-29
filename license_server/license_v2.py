@@ -10,6 +10,7 @@ import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Callable
+from urllib.parse import unquote, urlsplit
 
 from flask import Blueprint
 
@@ -27,6 +28,7 @@ from license_protocol import (
 
 GENERIC_INVALID = "Licenza o dispositivo non validi."
 PEPPER_FINGERPRINT_CONTEXT = b"TapeSense licensing v2 pepper fingerprint"
+DATABASE_FINGERPRINT_CONTEXT = b"TapeSense licensing v2 database identity\x00"
 SUPPORTED_PLANS = {"lifetime", "yearly", "monthly", "custom"}
 
 
@@ -58,6 +60,41 @@ def pepper_fingerprint(pepper: str) -> str:
         raise RuntimeError("LICENSE_KEY_PEPPER troppo corta")
     return hmac.new(
         pepper.encode("utf-8"), PEPPER_FINGERPRINT_CONTEXT, hashlib.sha256
+    ).hexdigest()
+
+
+def database_identity(database_url: str) -> str:
+    """Which PostgreSQL database a connection string opens: host and name.
+
+    User, password and parameters are left out, so two strings with different
+    credentials for the same Neon database agree. Neon's "-pooler" host is the
+    same endpoint as the direct one.
+    """
+    parsed = urlsplit((database_url or "").strip())
+    try:
+        host = (parsed.hostname or "").lower().rstrip(".")
+    except ValueError:
+        host = ""
+    if parsed.scheme not in ("postgres", "postgresql") or not host:
+        raise ValueError("stringa di connessione PostgreSQL non valida")
+    labels = host.split(".")
+    if labels[0].endswith("-pooler"):
+        labels[0] = labels[0][: -len("-pooler")]
+    database = unquote(parsed.path.lstrip("/")) or unquote(parsed.username or "")
+    return ".".join(labels) + "/" + database
+
+
+def database_fingerprint(database_url: str, pepper: str) -> str:
+    """Non-secret identifier used to detect an admin console on another database.
+
+    Computed from the connection string only: /health must never open Neon.
+    """
+    if len(pepper) < 32:
+        raise RuntimeError("LICENSE_KEY_PEPPER troppo corta")
+    return hmac.new(
+        pepper.encode("utf-8"),
+        DATABASE_FINGERPRINT_CONTEXT + database_identity(database_url).encode("utf-8"),
+        hashlib.sha256,
     ).hexdigest()
 
 

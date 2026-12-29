@@ -22,8 +22,10 @@ from typing import Callable
 from flask import Blueprint, jsonify, request
 
 from license_protocol import (
+    MAX_ACTIVATION_KEY_INPUT,
     LicenseProtocolError,
     decode_and_verify_lease,
+    normalize_activation_key,
     public_key_from_b64,
     public_key_sha256,
     verify_challenge_signature,
@@ -102,7 +104,12 @@ def create_blueprint(
         if not limited(10):
             return _refusal(429, "Troppe richieste.")
         body = request.get_json(silent=True) or {}
-        activation_key = str(body.get("activation_key") or "").strip().upper()
+        raw_key = str(body.get("activation_key") or "")
+        # Typographic dashes and invisible spaces from mail/chat copies: the
+        # same canonical form the desktop client computes (license_protocol).
+        activation_key = (
+            normalize_activation_key(raw_key) if len(raw_key) <= MAX_ACTIVATION_KEY_INPUT else ""
+        )
         device_id = str(body.get("device_id") or "").strip()
         public_key = str(body.get("device_public_key") or "").strip()
         if (

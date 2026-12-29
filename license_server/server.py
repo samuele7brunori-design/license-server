@@ -77,11 +77,13 @@ try:
     from license_server.license_v2 import init_schema as _init_v2_schema
     from license_server.license_v2 import authenticate_bearer_lease as _authenticate_v2
     from license_server.license_v2 import pepper_fingerprint as _pepper_fingerprint
+    from license_server.license_v2 import database_fingerprint as _database_fingerprint
 except ImportError:  # deployed files live side-by-side under /opt/license_server
     from license_v2 import create_blueprint as _create_v2_blueprint
     from license_v2 import init_schema as _init_v2_schema
     from license_v2 import authenticate_bearer_lease as _authenticate_v2
     from license_v2 import pepper_fingerprint as _pepper_fingerprint
+    from license_v2 import database_fingerprint as _database_fingerprint
 
 
 # ---------------------------------------------------------------------------
@@ -215,18 +217,25 @@ def health():
     closed when the database is unavailable.
     """
     try:
-        fingerprint = _pepper_fingerprint(
-            os.environ.get("LICENSE_KEY_PEPPER", "").strip()
-        )
-        return jsonify({
+        pepper = os.environ.get("LICENSE_KEY_PEPPER", "").strip()
+        payload = {
             "ok": True,
             "protocol": 2,
             "service": "tapesense-licensing",
             "database_probe": "on-demand",
-            "pepper_fingerprint": fingerprint,
-        })
+            "pepper_fingerprint": _pepper_fingerprint(pepper),
+        }
     except Exception:
         return jsonify({"ok": False}), 503
+    # Lets the admin console check that it writes to this same database.
+    # Derived from the connection string: the database is not opened here.
+    database_url = os.environ.get("DATABASE_URL", "").strip()
+    if database_url:
+        try:
+            payload["database_fingerprint"] = _database_fingerprint(database_url, pepper)
+        except ValueError:
+            pass
+    return jsonify(payload)
 
 
 # ---------------------------------------------------------------------------
