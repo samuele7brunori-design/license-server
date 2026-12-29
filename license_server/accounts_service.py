@@ -80,6 +80,11 @@ def _account_email(db, account_id: str) -> str:
     return row["email"] if row else ""
 
 
+def _account_created_at(db, account_id: str) -> str:
+    row = db.execute("SELECT created_at FROM accounts WHERE id=?", (account_id,)).fetchone()
+    return (row["created_at"] if row else "") or ""
+
+
 def summary(db, account_id: str, current_device_id: str = "") -> dict:
     """What the app shows: the account, its licenses and their active devices."""
     licenses = []
@@ -96,9 +101,12 @@ def summary(db, account_id: str, current_device_id: str = "") -> dict:
             "id": lic["id"], "plan": lic["plan"], "expires_at": lic["expires_at"],
             "max_devices": lic["max_devices"], "key_last4": lic["key_last4"],
             "valid": _valid_license(db, lic["id"]) is not None, "devices": devices,
+            # Informative (Account page): when the license was issued and joined this account.
+            "created_at": row_value(lic, "created_at") or "", "linked_at": row_value(lic, "linked_at") or "",
         })
     return {
-        "account": {"id": account_id, "email": _account_email(db, account_id)},
+        "account": {"id": account_id, "email": _account_email(db, account_id),
+                    "created_at": _account_created_at(db, account_id)},
         "licenses": licenses,
         "releases_per_30_days": release_limit(),
     }
